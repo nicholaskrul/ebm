@@ -834,7 +834,7 @@ if st.sidebar.button("🔄 Sync Fresh Airtable Data", use_container_width=True):
 # --- 8. WEEKLY AGGREGATION & GRAPH ENGINE (MONDAY–SUNDAY BUCKETING) ---
 def compute_weekly_profile_metrics(df_prof):
     """Aggregate an individual profile's metrics into Monday-anchored weekly buckets.
-    - Total followers: latest snapshot recorded in that Mon-Sun week (forward-filled across quiet weeks)
+    - Total followers: latest non-zero snapshot recorded in that Mon-Sun week (forward-filled across quiet weeks)
     - Profile views, Appearances, Post impressions: summed across all logs in that Mon-Sun week
     """
     if df_prof.empty:
@@ -843,6 +843,8 @@ def compute_weekly_profile_metrics(df_prof):
         )
 
     df_w = df_prof.copy().sort_values("Date")
+    # Treat 0 followers as missing/uncaptured so partial check-ins don't cause artificial drops
+    df_w["Total followers"] = df_w["Total followers"].replace(0, float("nan"))
     df_w["WeekStart"] = df_w["Date"].dt.to_period("W-SUN").dt.start_time
 
     weekly = (
@@ -862,7 +864,7 @@ def compute_weekly_profile_metrics(df_prof):
 
 def compute_weekly_team_metrics(df_company_metrics):
     """Aggregate team-wide metrics into unified Monday-anchored weekly buckets.
-    - Each executive's Total followers carries forward across quiet weeks so missing check-ins don't dip team reach.
+    - Each executive's Total followers carries forward across quiet weeks (ignoring 0s) so missing check-ins don't dip team reach.
     - Activity metrics (Profile views, Appearances, Post impressions) sum across all logs in that week.
     """
     if df_company_metrics.empty:
@@ -871,6 +873,8 @@ def compute_weekly_team_metrics(df_company_metrics):
         )
 
     df_w = df_company_metrics.copy().sort_values("Date")
+    # Treat 0 followers as missing/uncaptured before grouping
+    df_w["Total followers"] = df_w["Total followers"].replace(0, float("nan"))
     df_w["WeekStart"] = df_w["Date"].dt.to_period("W-SUN").dt.start_time
 
     # 1. Roll up per profile per week first
@@ -893,9 +897,9 @@ def compute_weekly_team_metrics(df_company_metrics):
         [profiles, all_weeks], names=["Profile Name", "WeekStart"]
     )
     per_prof_full = per_prof_week.set_index(["Profile Name", "WeekStart"]).reindex(grid)
-    per_prof_full["Total followers"] = per_prof_full.groupby(level=0)[
-        "Total followers"
-    ].ffill()
+    per_prof_full["Total followers"] = (
+        per_prof_full.groupby(level=0)["Total followers"].ffill().bfill()
+    )
 
     # 3. Sum across all executives for each Monday week
     team_weekly = (
