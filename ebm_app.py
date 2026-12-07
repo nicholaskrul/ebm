@@ -13,7 +13,7 @@ from urllib3.util import Retry
 from xhtml2pdf import pisa
 
 # --- 1. APPLICATION CONFIGURATION & VERSIONING ---
-APP_VERSION = "6.2"
+APP_VERSION = "6.3"
 
 st.set_page_config(
     page_title=f"Executive Analytics Hub v{APP_VERSION}",
@@ -345,7 +345,7 @@ all_companies_list = st.session_state.all_companies_list
 
 # --- 5. STREAMLINED COMPARTMENTALIZED SIDEBAR CONTROLLER ---
 st.sidebar.title("🏢 Navigation Control Panel")
-st.sidebar.caption(f"🚀 **Build v{APP_VERSION} | PDF Chart Embedding Fix**")
+st.sidebar.caption(f"🚀 **Build v{APP_VERSION} | Weekly Mon–Sun Rollups**")
 
 if not all_companies_list:
     st.error(
@@ -831,18 +831,91 @@ if st.sidebar.button("🔄 Sync Fresh Airtable Data", use_container_width=True):
     st.rerun()
 
 
-# --- 8. GRAPH ENGINE (BASE64 EMBEDDED IMAGES FOR XHTML2PDF) ---
-# Charts are returned as base64 data URIs and embedded straight into the HTML.
-# Newer xhtml2pdf releases refuse to read local files outside the working
-# directory (e.g. /tmp), so temp-file paths silently produce blank charts.
+# --- 8. WEEKLY AGGREGATION & GRAPH ENGINE (MONDAY–SUNDAY BUCKETING) ---
+def compute_weekly_profile_metrics(df_prof):
+    """Aggregate an individual profile's metrics into Monday-anchored weekly buckets.
+    - Total followers: latest snapshot recorded in that Mon-Sun week (forward-filled across quiet weeks)
+    - Profile views, Appearances, Post impressions: summed across all logs in that Mon-Sun week
+    """
+    if df_prof.empty:
+        return pd.DataFrame(
+            columns=["Total followers", "Profile views", "Appearances", "Post impressions"]
+        )
+
+    df_w = df_prof.copy().sort_values("Date")
+    df_w["WeekStart"] = df_w["Date"].dt.to_period("W-SUN").dt.start_time
+
+    weekly = (
+        df_w.groupby("WeekStart")
+        .agg({
+            "Total followers": "last",
+            "Profile views": lambda s: s.sum(min_count=1),
+            "Appearances": lambda s: s.sum(min_count=1),
+            "Post impressions": lambda s: s.sum(min_count=1),
+        })
+        .sort_index()
+    )
+    weekly["Total followers"] = weekly["Total followers"].ffill()
+    weekly.index = weekly.index.strftime("%Y-%m-%d")
+    return weekly
+
+
+def compute_weekly_team_metrics(df_company_metrics):
+    """Aggregate team-wide metrics into unified Monday-anchored weekly buckets.
+    - Each executive's Total followers carries forward across quiet weeks so missing check-ins don't dip team reach.
+    - Activity metrics (Profile views, Appearances, Post impressions) sum across all logs in that week.
+    """
+    if df_company_metrics.empty:
+        return pd.DataFrame(
+            columns=["Total followers", "Profile views", "Appearances", "Post impressions"]
+        )
+
+    df_w = df_company_metrics.copy().sort_values("Date")
+    df_w["WeekStart"] = df_w["Date"].dt.to_period("W-SUN").dt.start_time
+
+    # 1. Roll up per profile per week first
+    per_prof_week = (
+        df_w.groupby(["Profile Name", "WeekStart"])
+        .agg({
+            "Total followers": "last",
+            "Profile views": lambda s: s.sum(min_count=1),
+            "Appearances": lambda s: s.sum(min_count=1),
+            "Post impressions": lambda s: s.sum(min_count=1),
+        })
+        .reset_index()
+    )
+
+    all_weeks = sorted(per_prof_week["WeekStart"].unique())
+    profiles = per_prof_week["Profile Name"].unique()
+
+    # 2. Reindex every profile across all active company weeks so Total followers forward-fills cleanly
+    grid = pd.MultiIndex.from_product(
+        [profiles, all_weeks], names=["Profile Name", "WeekStart"]
+    )
+    per_prof_full = per_prof_week.set_index(["Profile Name", "WeekStart"]).reindex(grid)
+    per_prof_full["Total followers"] = per_prof_full.groupby(level=0)[
+        "Total followers"
+    ].ffill()
+
+    # 3. Sum across all executives for each Monday week
+    team_weekly = (
+        per_prof_full.groupby(level=1)
+        .agg({
+            "Total followers": lambda s: s.sum(min_count=1),
+            "Profile views": lambda s: s.sum(min_count=1),
+            "Appearances": lambda s: s.sum(min_count=1),
+            "Post impressions": lambda s: s.sum(min_count=1),
+        })
+        .sort_index()
+    )
+    team_weekly.index = team_weekly.index.strftime("%Y-%m-%d")
+    return team_weekly
+
+
 def export_plot_to_tempfile(
     df_source, column_name, chart_type="line", color="#0a66c2"
 ):
-    """Render a chart and return it as a PNG data URI ("" if there is no data).
-
-    The function name is kept so existing callers do not change, but no temp
-    file is written any more.
-    """
+    """Render a chart and return it as a PNG data URI ("" if there is no data)."""
     if df_source.empty or column_name not in df_source.columns:
         return ""
 
@@ -881,6 +954,9 @@ def export_plot_to_tempfile(
             alpha=0.85,
             width=0.6,
         )
+
+    if len(x_vals) > 6:
+        ax.tick_params(axis="x", rotation=30)
 
     buf = io.BytesIO()
     fig.savefig(buf, format="png", bbox_inches="tight", dpi=150)
@@ -969,7 +1045,7 @@ def generate_team_progress_pdf(
 
         <div class="page-break"></div>
         <div class='header'>
-            <h1>Combined Team Macro-Trend Vectors (All-Time History)</h1>
+            <h1>Combined Team Weekly Macro-Trends (Mon–Sun)</h1>
         </div>
         <table class='grid-table'>
             <tr>
@@ -1013,23 +1089,17 @@ def generate_team_progress_pdf(
         </tr>
         """
 
-    hist_metrics_clean = (
-        trends_df.groupby(level=0).last()
-        if isinstance(trends_df.index, pd.MultiIndex)
-        else trends_df.groupby(trends_df.index).last()
-    )
-
     img_fol = export_plot_to_tempfile(
-        hist_metrics_clean, "Total followers", "line", brand_color
+        trends_df, "Total followers", "line", brand_color
     )
     img_views = export_plot_to_tempfile(
-        hist_metrics_clean, "Profile views", "line", "#1db954"
+        trends_df, "Profile views", "line", "#1db954"
     )
     img_app = export_plot_to_tempfile(
-        hist_metrics_clean, "Appearances", "line", "#ff9900"
+        trends_df, "Appearances", "line", "#ff9900"
     )
     img_post_imp = export_plot_to_tempfile(
-        hist_metrics_clean, "Post impressions", "line", "#0077b5"
+        trends_df, "Post impressions", "line", "#0077b5"
     )
 
     final_html = (
@@ -1042,15 +1112,15 @@ def generate_team_progress_pdf(
             f"{int(df_source['Post Impressions'].sum() if 'Post Impressions' in df_source.columns else 0):,}",
         )
         .replace(
-            "__CARD_FOL__", make_img_card_html(img_fol, "Combined Follower Growth")
+            "__CARD_FOL__", make_img_card_html(img_fol, "Combined Follower Growth (Weekly)")
         )
         .replace(
             "__CARD_VIEWS__",
-            make_img_card_html(img_views, "Combined Profile Views"),
+            make_img_card_html(img_views, "Combined Profile Views (Weekly)"),
         )
         .replace(
             "__CARD_APP__",
-            make_img_card_html(img_app, "Combined Platform-Wide Visibility"),
+            make_img_card_html(img_app, "Combined Platform-Wide Visibility (Weekly)"),
         )
         .replace(
             "__CARD_POST_IMP__",
@@ -1064,7 +1134,7 @@ def generate_team_progress_pdf(
 
 
 def generate_single_progress_pdf(
-    hist_metrics,
+    weekly_hist_metrics,
     content_df,
     manager_notes_str,
     selected_profile,
@@ -1141,7 +1211,7 @@ def generate_single_progress_pdf(
         <div class='notes-block'>__COMMENTARY__</div>
 
         <div class="page-break"></div>
-        <div class='header'><h1>Core Strategic Performance Vectors (All-Time History)</h1></div>
+        <div class='header'><h1>Core Strategic Weekly Vectors (Mon–Sun)</h1></div>
         <table class='grid-table'>
             <tr>
                 <td>__CARD_IND_FOL__</td>
@@ -1162,23 +1232,18 @@ def generate_single_progress_pdf(
         if manager_notes_str
         else "<em>No remarks logged.</em>"
     )
-    hist_metrics_clean = (
-        hist_metrics.groupby("Date").last()
-        if not hist_metrics.empty
-        else pd.DataFrame()
-    )
 
     img_ind_fol = export_plot_to_tempfile(
-        hist_metrics_clean, "Total followers", "line", brand_color
+        weekly_hist_metrics, "Total followers", "line", brand_color
     )
     img_ind_app = export_plot_to_tempfile(
-        hist_metrics_clean, "Appearances", "line", "#ff9900"
+        weekly_hist_metrics, "Appearances", "line", "#ff9900"
     )
     img_ind_views = export_plot_to_tempfile(
-        hist_metrics_clean, "Profile views", "line", "#1db954"
+        weekly_hist_metrics, "Profile views", "line", "#1db954"
     )
     img_ind_post_imp = export_plot_to_tempfile(
-        hist_metrics_clean, "Post impressions", "line", "#0077b5"
+        weekly_hist_metrics, "Post impressions", "line", "#0077b5"
     )
 
     content_section_html = ""
@@ -1262,17 +1327,17 @@ def generate_single_progress_pdf(
         .replace("__COMMENTARY__", comment_html)
         .replace(
             "__CARD_IND_FOL__",
-            make_img_card_html(img_ind_fol, "Total Followers"),
+            make_img_card_html(img_ind_fol, "Total Followers (Weekly)"),
         )
         .replace(
             "__CARD_IND_APP__",
             make_img_card_html(
-                img_ind_app, "Platform-Wide Profile Appearances"
+                img_ind_app, "Platform-Wide Profile Appearances (Weekly)"
             ),
         )
         .replace(
             "__CARD_IND_VIEWS__",
-            make_img_card_html(img_ind_views, "Profile Views"),
+            make_img_card_html(img_ind_views, "Profile Views (Weekly)"),
         )
         .replace(
             "__CARD_IND_POST_IMP__",
@@ -1287,7 +1352,7 @@ def generate_single_progress_pdf(
     return render_pdf_bytes(final_html)
 
 
-# --- 10. CROSS-PROFILE LEADERBOARD STANDINGS ENGINE ---
+# --- 10. CROSS-PROFILE LEADERBOARD STANDINGS ENGINE (DECOUPLED METRIC LOOKUPS) ---
 def compute_profile_standings(
     df_metrics_source, df_posts_source, target_profiles, selected_ym_target
 ):
@@ -1416,20 +1481,7 @@ with tab_team:
                     args=(name,),
                 )
 
-    team_trends_df = (
-        df_metrics.groupby("Date")
-        .agg({
-            "Total followers": "sum",
-            "Profile views": "sum",
-            "Appearances": "sum",
-            "Post impressions": "sum",
-        })
-        .sort_index()
-        if not df_metrics.empty
-        else pd.DataFrame(
-            columns=["Total followers", "Profile views", "Appearances", "Post impressions"]
-        )
-    )
+    team_trends_df = compute_weekly_team_metrics(df_metrics)
 
     if st.button("🛠️ Compile Portfolio PDF Report"):
         try:
@@ -1484,22 +1536,22 @@ with tab_team:
     t_col4.metric("Combined Post Impressions", f"{total_post_impressions:,}")
 
     st.markdown("---")
-    st.subheader("📊 Combined Team Macro-Trend Vectors (All-Time History)")
+    st.subheader("📊 Combined Team Weekly Macro-Trends (Mon–Sun)")
 
     if not team_trends_df.empty:
         tc1, tc2 = st.columns(2)
         with tc1:
-            st.caption("👥 Combined Follower Growth")
+            st.caption("👥 Combined Follower Growth (Weekly)")
             st.line_chart(
                 team_trends_df[["Total followers"]].ffill(), color=client_brand_color
             )
-            st.caption("🔍 Combined Platform-Wide Visibility")
-            st.line_chart(team_trends_df[["Appearances"]].ffill(), color="#ff9900")
+            st.caption("🔍 Combined Platform-Wide Visibility (Weekly)")
+            st.line_chart(team_trends_df[["Appearances"]].fillna(0), color="#ff9900")
         with tc2:
-            st.caption("👀 Combined Profile Views")
-            st.line_chart(team_trends_df[["Profile views"]].ffill(), color="#1db954")
+            st.caption("👀 Combined Profile Views (Weekly)")
+            st.line_chart(team_trends_df[["Profile views"]].fillna(0), color="#1db954")
             st.caption("📊 Combined Weekly Post Impressions")
-            st.line_chart(team_trends_df[["Post impressions"]].ffill(), color="#0077b5")
+            st.line_chart(team_trends_df[["Post impressions"]].fillna(0), color="#0077b5")
     else:
         st.info("No historical metrics exist to display combined team curves yet.")
 
@@ -1558,6 +1610,7 @@ with tab_individual:
             if not df_metrics.empty
             else pd.DataFrame()
         )
+        profile_weekly_metrics = compute_weekly_profile_metrics(profile_metrics)
 
         individual_posts = (
             df_posts[df_posts["Profile Name"] == selected_profile].copy()
@@ -1720,7 +1773,7 @@ with tab_individual:
             ):
                 try:
                     single_pdf_bytes = generate_single_progress_pdf(
-                        profile_metrics,
+                        profile_weekly_metrics,
                         target_posts,
                         st.session_state.manager_notes.get(selected_profile, ""),
                         selected_profile,
@@ -1797,30 +1850,28 @@ with tab_individual:
                 )
 
             st.markdown("---")
-            st.subheader("📊 Core Strategic Performance Vectors (All-Time History)")
+            st.subheader("📊 Core Strategic Weekly Vectors (Mon–Sun)")
 
-            if not profile_metrics.empty:
-                profile_metrics_clean = profile_metrics.groupby("Date").last()
-
+            if not profile_weekly_metrics.empty:
                 ic1, ic2 = st.columns(2)
                 with ic1:
-                    st.caption("📈 Total Followers")
+                    st.caption("📈 Total Followers (Weekly)")
                     st.line_chart(
-                        profile_metrics_clean[["Total followers"]].ffill(),
+                        profile_weekly_metrics[["Total followers"]].ffill(),
                         color=client_brand_color,
                     )
-                    st.caption("🔍 Platform-Wide Search Appearances")
+                    st.caption("🔍 Platform-Wide Search Appearances (Weekly)")
                     st.line_chart(
-                        profile_metrics_clean[["Appearances"]].ffill(), color="#ff9900"
+                        profile_weekly_metrics[["Appearances"]].fillna(0), color="#ff9900"
                     )
                 with ic2:
-                    st.caption("👀 Profile Views")
+                    st.caption("👀 Profile Views (Weekly)")
                     st.line_chart(
-                        profile_metrics_clean[["Profile views"]].ffill(), color="#1db954"
+                        profile_weekly_metrics[["Profile views"]].fillna(0), color="#1db954"
                     )
                     st.caption("📊 Weekly Post Impressions")
                     st.line_chart(
-                        profile_metrics_clean[["Post impressions"]].ffill(), color="#0077b5"
+                        profile_weekly_metrics[["Post impressions"]].fillna(0), color="#0077b5"
                     )
             else:
                 st.info("No weekly metric logs recorded for this executive yet.")
